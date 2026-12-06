@@ -94,6 +94,80 @@ def main() -> int:
     status, data = call("DELETE", "/api/sandboxes/ghost")
     check("删除不存在的沙箱幂等成功", status == 200 and data["idempotent"] is True)
 
+    print("[复盘] 故障占满 / 被拒创建 / 重试 / 重置后复用 → 查池满时段")
+    call("POST", "/api/reset")
+    call("POST", "/api/pool", {"cidr": "10.244.8.0/30"})  # 2 个地址
+    call("POST", "/api/sandboxes", {"sandbox_id": "rp-a"})
+    call("POST", "/api/sandboxes", {"sandbox_id": "rp-b"})
+
+    # 丢回执造成第三/第四个占用被保留？/30 只有 2 个，先验证池满被拒
+    status, data = call("POST", "/api/sandboxes", {"sandbox_id": "rp-rej"})
+    check("池满时创建被拒", status == 507 and data["error"] == "pool_exhausted", str(data))
+
+    # 池满状态下重试（占用不变）不应另起一段
+    call("POST", "/api/sandboxes/rp-b/retry", {"drop_add_receipt": False})
+
+    review = call("GET", "/api/replay")[1]
+    segs = [iv for ep in review["epochs"] for iv in ep["intervals"]]
+    check("复盘有池满时段", len(segs) >= 1)
+    seg = segs[0]
+    check("列出已接入的两个沙箱",
+          {i["sandbox_id"] for i in seg["sandboxes"]["configured"]} == {"rp-a", "rp-b"})
+    check("段内列出被拒创建",
+          [r["sandbox_id"] for r in seg["rejected_creates"]] == ["rp-rej"])
+    check("占用未变的重试被标注不另起一段（占用不变事件数为准）",
+          not any(c["sandbox_id"] == "rp-b" and c["to"] != "configured"
+                  for c in seg["occupancy_changes"]))
+
+    print("[复盘] 撤除受阻的沙箱与失败 DEL 的占用变化")
+    call("POST", "/api/faults", {"remove_status_unknown": True})
+    status, data = call("DELETE", "/api/sandboxes/rp-a")
+    check("DEL 失败返回 remove_status_unknown", status == 500, str(data))
+    call("POST", "/api/faults", {"remove_status_unknown": False})
+    review = call("GET", "/api/replay")[1]
+    seg = [iv for ep in review["epochs"] for iv in ep["intervals"]][-1]
+    check("段内列撤除受阻沙箱",
+          "rp-a" in [i["sandbox_id"] for i in seg["sandboxes"]["removing"]])
+    check("失败 DEL 的占用变化已入账",
+          any(c["cause"] == "remove_status_unknown" for c in seg["occupancy_changes"]))
+
+    print("[复盘] 确认撤除并复用地址后，旧时段闭合、新时段另起")
+    call("DELETE", "/api/sandboxes/rp-a", {"remove_status_unknown": False})
+    call("POST", "/api/sandboxes", {"sandbox_id": "rp-new", "drop_add_receipt": False})
+    review = call("GET", "/api/replay")[1]
+    all_segs = [iv for ep in review["epochs"] for iv in ep["intervals"]]
+    check("出现两段池满（腾出后又占满）", len(all_segs) >= 2, str([s["start"] for s in all_segs]))
+    check("新沙箱复用 10.244.8.1",
+          any(i["sandbox_id"] == "rp-new" and i["ipv4"] == "10.244.8.1"
+              for s in all_segs for i in s["sandboxes"]["configured"]),
+          str(all_segs))
+
+    print("[复盘] 重置后用同一 CIDR：旧时段结束，新世代分开记录")
+    status, data = call("POST", "/api/pool", {"cidr": "10.244.8.0/30", "force": True})
+    call("POST", "/api/sandboxes", {"sandbox_id": "rp-epoch2"})
+    review = call("GET", "/api/replay")[1]
+    check("同一 CIDR 在重设后各成一段、旧世代已闭合",
+          len(review["epochs"]) >= 2
+          and [e["cidr"] for e in review["epochs"][-2:]] == ["10.244.8.0/30", "10.244.8.0/30"]
+          and review["epochs"][-2]["end"] is not None,
+          str([(e["epoch"], e["cidr"], e["end"]) for e in review["epochs"]]))
+    check("旧世代池满段不再 ongoing",
+          all(not iv["ongoing"]
+              for e in review["epochs"] if e["end"] is not None
+              for iv in e["intervals"]),
+          str([(e["epoch"], e["end"], [iv["ongoing"] for iv in e["intervals"]])
+               for e in review["epochs"]]))
+
+    print("[复盘] 历史不足时标明可查范围")
+    now = call("GET", "/api/state")[1]["now_ts"]
+    review = call("GET", f"/api/replay?start={now - 86400}&end={now}")[1]
+    check("标记历史不足", review["coverage"]["insufficient_history"] is True, str(review["coverage"]))
+    check("给出最早可查时刻", review["coverage"]["history_started"] is not None)
+
+    status, data = call("GET", "/api/replay?start=100&end=50")
+    check("起止倒置返回 400", status == 400 and data["error"] == "invalid_window", str(data))
+
+    call("POST", "/api/reset")
     call("POST", "/api/faults", {"drop_add_receipt": False, "remove_status_unknown": False})
     print(f"\n结果：{PASS} 通过 / {FAIL} 失败")
     return 1 if FAIL else 0

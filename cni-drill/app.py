@@ -27,6 +27,31 @@ def create_app() -> Flask:
     def get_state():
         return jsonify(lab.snapshot())
 
+    @app.get("/api/replay")
+    def replay():
+        """耗尽复盘：最近 10 分钟或网页选定的起止时刻内，各池满时段。"""
+        def as_float(value):
+            if value in (None, ""):
+                return None
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(value)
+            if number != number or number in (float("inf"), float("-inf")):
+                raise ValueError(value)
+            return number
+
+        try:
+            start_ts = as_float(request.args.get("start"))
+            end_ts = as_float(request.args.get("end"))
+        except ValueError:
+            return jsonify({"error": "invalid_time",
+                            "message": "start / end 需为 Unix 秒（可为小数）"}), 400
+        if start_ts is not None and end_ts is not None and start_ts > end_ts:
+            return jsonify({"error": "invalid_window",
+                            "message": "start 不能晚于 end"}), 400
+        return jsonify(lab.exhaustion_review(start_ts, end_ts))
+
     @app.post("/api/pool")
     def set_pool():
         body = request.get_json(silent=True) or {}

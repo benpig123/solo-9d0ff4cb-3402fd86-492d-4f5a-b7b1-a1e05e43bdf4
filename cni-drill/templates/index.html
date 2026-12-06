@@ -75,6 +75,29 @@
   .empty { color: var(--muted); padding: 22px; text-align: center; }
   .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
   code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; }
+  input[type=datetime-local] {
+    background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 7px 9px; font-size: 13px;
+  }
+  .replay-warn { background: rgba(245,158,11,.12); border: 1px solid var(--amber);
+    color: var(--amber); padding: 9px 12px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+  .epoch { border: 1px solid var(--line); border-radius: 8px; padding: 12px; margin-bottom: 14px; }
+  .epoch > .head { display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; margin-bottom: 10px; }
+  .epoch > .head b.mono { color: var(--accent); }
+  .seg { background: var(--panel2); border-left: 3px solid var(--red); border-radius: 6px;
+    padding: 10px 12px; margin-bottom: 10px; }
+  .seg .title { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; }
+  .seg .title .dur { color: var(--muted); font-size: 12px; }
+  .seg .cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
+  @media (max-width: 980px) { .seg .cols { grid-template-columns: 1fr; } }
+  .seg .col h4 { margin: 0 0 6px; font-size: 12px; color: var(--muted); font-weight: 600; }
+  .seg .chip { display: block; font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 12px; padding: 2px 0; }
+  .seg .none { color: var(--muted); font-size: 12px; }
+  .seg details { margin-top: 8px; }
+  .seg details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+  .seg details table { margin-top: 6px; }
+  .seg .retry-nochange { color: var(--muted); }
 </style>
 </head>
 <body>
@@ -154,12 +177,31 @@
     <h2>⑥ 事件日志</h2>
     <div class="log" id="log"></div>
   </section>
+
+  <!-- 耗尽复盘 -->
+  <section class="card">
+    <h2>⑦ 耗尽复盘（最近 10 分钟 · 池满时段）</h2>
+    <div class="row">
+      <label class="muted">起 <input type="datetime-local" id="replayStart" step="1" onchange="syncReplayBounds('start')"></label>
+      <label class="muted">止 <input type="datetime-local" id="replayEnd" step="1" onchange="syncReplayBounds('end')"></label>
+      <button id="replayWindowBtn" onclick="loadReplayWindow()">按所选时段查询</button>
+      <button id="replayRecentBtn" class="secondary" onclick="loadReplayRecent()">最近 10 分钟</button>
+    </div>
+    <div class="hint">
+      选“起”自动沿用当前“止”；选“止”自动向前推 10 分钟作为“起”。按地址占用变化切分池满区间，
+      分列待确认（reserved）、已接入（configured）与撤除受阻（removing）的沙箱，以及段内因池满被拒的创建。
+      重试若未改变占用状态，不会另起一段（在“段内重试”中标注）。重新设池 / 强制重置 / 清空会结束旧池时段，
+      同一 CIDR 再设也分开记录。窗口开始前已占用的地址照算。
+    </div>
+    <div id="replayOut" style="margin-top: 12px;"><div class="empty">加载中…</div></div>
+  </section>
 </main>
 
 <div id="toast"></div>
 
 <script>
-let STATE = { leases: [], nics: [], faults: {}, events: [], pool: null, pool_stats: null };
+let STATE = { leases: [], nics: [], faults: {}, events: [], pool: null, pool_stats: null, now_ts: 0, history_started_ts: null };
+let REPLAY_MODE = 'recent';   // recent = 最近 10 分钟；window = 用户选定起止
 
 async function api(method, url, body) {
   const opt = { method, headers: { 'Content-Type': 'application/json' } };
@@ -265,6 +307,9 @@ function render() {
 async function refresh() {
   STATE = await api('GET', '/api/state');
   render();
+  // 复盘区跟随：默认最近 10 分钟，或沿用用户选定的时段，静默刷新
+  if (REPLAY_MODE === 'recent') loadReplayRecent(true);
+  else loadReplayWindow(true);
 }
 
 async function setPool(force) {
@@ -299,6 +344,123 @@ async function delSbx(id, forceHealthy) {
   if (r) toast(r.idempotent ? `${id} 已不存在，DEL 幂等成功` : `${id} 网卡已撤除，地址 ${r.released_ipv4 || ''} 已回收`, true);
 }
 
+// ---------------- 耗尽复盘 ----------------
+// 复盘分列的键与后端 sandboxes 字段一致：pending / configured / removing
+const SEGMENT_LABEL = {
+  pending: '待确认（reserved）',
+  configured: '已接入（configured）',
+  removing: '撤除受阻（removing）',
+};
+function toLocalInput(ts) {
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+function inputToTs(id) {
+  const v = document.getElementById(id).value;
+  return v ? new Date(v).getTime() / 1000 : null;
+}
+function syncReplayBounds(changed) {
+  // 选“起”沿用当前“止”；选“止”自动向前推 10 分钟作为“起”
+  const s = inputToTs('replayStart'), e = inputToTs('replayEnd');
+  if (changed === 'start' && s !== null && (e === null || e < s)) {
+    document.getElementById('replayEnd').value = toLocalInput(s + 600);
+  }
+  if (changed === 'end' && e !== null) {
+    document.getElementById('replayStart').value = toLocalInput(e - 600);
+  }
+}
+function seedReplayInputs() {
+  const now = STATE.now_ts || Date.now() / 1000;
+  document.getElementById('replayStart').value = toLocalInput(now - 600);
+  document.getElementById('replayEnd').value = toLocalInput(now);
+}
+function renderReplay(data) {
+  const cv = data.coverage;
+  let html = '';
+  if (cv.insufficient_history) {
+    html += `<div class="replay-warn">历史不足：可查最早为 <b>${esc(cv.history_started || '—')}</b>，
+      已按可查范围 <b>${esc(cv.effective_start || '—')}</b> ~ <b>${esc(data.window.end)}</b> 展示。</div>`;
+  }
+  if (!data.epochs.length || !data.epochs.some(e => e.intervals.length)) {
+    html = `<div class="empty">所选时段内没有池满时段${cv.insufficient_history ? '（可查范围内）' : ''}。</div>`;
+    document.getElementById('replayOut').innerHTML = html;
+    return;
+  }
+  for (const ep of data.epochs) {
+    html += `<div class="epoch">
+      <div class="head"><b class="mono">${esc(ep.cidr || '（未设池）')}</b>
+        <span class="muted">世代 #${ep.epoch} · 容量 ${ep.total} · 起 ${esc(ep.start)}${ep.end ? ' · 止 ' + esc(ep.end) : ' · 进行中'}</span>
+        <span class="badge b-released">${ep.intervals.length} 段池满</span></div>`;
+    for (const seg of ep.intervals) {
+      html += `<div class="seg">
+        <div class="title"><b>池满</b><span class="mono">${esc(seg.start)} → ${esc(seg.end)}</span>
+          <span class="dur">持续 ${seg.duration_seconds}s${seg.ongoing ? ' · 仍在持续' : ''}</span></div>
+        <div class="cols">`;
+      for (const key of ['pending', 'configured', 'removing']) {
+        const label = SEGMENT_LABEL[key];
+        const list = seg.sandboxes[key] || [];
+        html += `<div class="col"><h4>${label}（${list.length}）</h4>` +
+          (list.length
+            ? list.map(i => `<span class="chip">${esc(i.sandbox_id)} · ${esc(i.ipv4)}</span>`).join('')
+            : '<span class="none">无</span>') + `</div>`;
+      }
+      html += `</div>`;
+      // 段内因池满被拒的创建
+      html += `<details><summary>段内因池满被拒的创建（${seg.rejected_creates.length}）</summary>` +
+        (seg.rejected_creates.length
+          ? `<table><thead><tr><th>时刻</th><th>沙箱 ID / 网卡</th></tr></thead><tbody>${
+              seg.rejected_creates.map(r => `<tr><td class="mono">${esc(r.time)}</td>
+                <td class="mono">${esc(r.sandbox_id || '自动生成')} <span class="muted">/${esc(r.ifname)}</span></td></tr>`).join('')}</tbody></table>`
+          : '<span class="none">无</span>') + `</details>`;
+      // 段内占用变化（含失败操作里已发生的部分）
+      html += `<details><summary>段内占用变化（${seg.occupancy_changes.length}）</summary>` +
+        (seg.occupancy_changes.length
+          ? `<table><thead><tr><th>时刻</th><th>沙箱</th><th>地址</th><th>状态变化</th><th>原因</th></tr></thead><tbody>${
+              seg.occupancy_changes.map(c => `<tr><td class="mono">${esc(c.time)}</td>
+                <td class="mono">${esc(c.sandbox_id)}</td><td class="mono">${esc(c.ipv4)}</td>
+                <td class="mono">${esc(c.from || '—')} → ${esc(c.to)}</td>
+                <td class="muted">${esc(c.detail)}</td></tr>`).join('')}</tbody></table>`
+          : '<span class="none">无</span>') + `</details>`;
+      // 段内重试；占用未变标注“未另起一段”
+      html += `<details><summary>段内重试（${seg.retries.length}）</summary>` +
+        (seg.retries.length
+          ? `<table><thead><tr><th>时刻</th><th>操作</th><th>沙箱</th><th>结果</th><th>占用</th></tr></thead><tbody>${
+              seg.retries.map(a => `<tr><td class="mono">${esc(a.time)}</td>
+                <td class="mono">${esc(a.operation.toUpperCase())}</td><td class="mono">${esc(a.sandbox_id)}</td>
+                <td class="mono">${esc(a.error || a.outcome)}</td>
+                <td class="${a.occupancy_changed ? '' : 'retry-nochange'}">${a.occupancy_changed ? esc((a.from || '—') + ' → ' + a.to) : '未改变占用 · 未另起一段'}</td></tr>`).join('')}</tbody></table>`
+          : '<span class="none">无</span>') + `</details>`;
+      html += `</div>`;
+    }
+    html += `</div>`;
+  }
+  document.getElementById('replayOut').innerHTML = html;
+}
+async function loadReplay(params, silent) {
+  try {
+    const data = await api('GET', '/api/replay' + params);
+    renderReplay(data);
+  } catch (e) {
+    if (!silent) toast(e.message, false);
+  }
+}
+async function loadReplayRecent(silent) {
+  REPLAY_MODE = 'recent';
+  if (!silent) seedReplayInputs();
+  await loadReplay('', silent);
+}
+async function loadReplayWindow(silent) {
+  REPLAY_MODE = 'window';
+  const s = inputToTs('replayStart'), e = inputToTs('replayEnd');
+  if (s === null || e === null) {
+    if (!silent) toast('请选择起止时刻', false);
+    return;
+  }
+  await loadReplay(`?start=${encodeURIComponent(s)}&end=${encodeURIComponent(e)}`, silent);
+}
+
+seedReplayInputs();
 refresh();
 setInterval(refresh, 2000);
 </script>
