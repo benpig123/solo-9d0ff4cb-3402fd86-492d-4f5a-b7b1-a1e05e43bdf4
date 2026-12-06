@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>单节点 CNI 演练台</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel2: #273449; --line: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --green: #22c55e; --amber: #f59e0b; --red: #ef4444; --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header { padding: 18px 24px; border-bottom: 1px solid var(--line); display: flex; align-items: baseline; gap: 14px; }
+  header h1 { margin: 0; font-size: 20px; }
+  header .sub { color: var(--muted); font-size: 13px; }
+  main { padding: 20px 24px 60px; max-width: 1280px; margin: 0 auto; display: grid; gap: 18px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  @media (max-width: 980px) { .grid2 { grid-template-columns: 1fr; } .side-by-side { grid-template-columns: 1fr !important; } }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .card h2 { margin: 0 0 12px; font-size: 15px; color: var(--accent); }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  input[type=text] {
+    background: var(--panel2); border: 1px solid var(--line); color: var(--text);
+    border-radius: 6px; padding: 8px 10px; min-width: 160px;
+  }
+  input[type=text]:focus { outline: 1px solid var(--accent); }
+  button {
+    background: var(--accent); color: #082f49; border: 0; border-radius: 6px;
+    padding: 8px 14px; font-weight: 600; cursor: pointer;
+  }
+  button.secondary { background: var(--panel2); color: var(--text); border: 1px solid var(--line); }
+  button.danger { background: var(--red); color: #fff; }
+  button.ghost { background: transparent; color: var(--muted); border: 1px solid var(--line); padding: 5px 10px; font-weight: 400; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  label.switch { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; flex: 1; cursor: pointer; }
+  label.switch.on { border-color: var(--red); box-shadow: inset 0 0 0 1px var(--red); }
+  label.switch .t { font-weight: 600; }
+  label.switch .d { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .b-reserved { background: rgba(245,158,11,.18); color: var(--amber); }
+  .b-configured { background: rgba(34,197,94,.18); color: var(--green); }
+  .b-removing { background: rgba(239,68,68,.18); color: var(--red); }
+  .b-released { background: rgba(148,163,184,.18); color: var(--muted); }
+  .b-nic-configured { background: rgba(167,139,250,.18); color: var(--violet); }
+  .b-nic-removing { background: rgba(239,68,68,.18); color: var(--red); }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); font-size: 13px; vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  td.mono, .mono { font-family: ui-monospace, Menlo, Consolas, monospace; }
+  .muted { color: var(--muted); }
+  .ip { color: var(--green); font-weight: 700; }
+  .ip-held { color: var(--amber); font-weight: 700; }
+  .side-by-side { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start; }
+  .side-by-side .card { margin: 0; }
+  table .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  table .actions button { padding: 5px 10px; font-size: 12px; font-weight: 500; }
+  .stats { display: flex; gap: 18px; margin-top: 10px; color: var(--muted); font-size: 13px; flex-wrap: wrap; }
+  .stats b { color: var(--text); }
+  #toast { position: fixed; right: 24px; bottom: 24px; display: grid; gap: 8px; z-index: 10; }
+  .toast { padding: 12px 16px; border-radius: 8px; max-width: 420px; box-shadow: 0 8px 24px rgba(0,0,0,.4); animation: in .2s ease; }
+  .toast.ok { background: #052e16; border: 1px solid var(--green); }
+  .toast.err { background: #450a0a; border: 1px solid var(--red); }
+  @keyframes in { from { transform: translateY(8px); opacity: 0; } }
+  .log { max-height: 260px; overflow: auto; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 12px; }
+  .log .e { padding: 4px 0; border-bottom: 1px dashed var(--line); display: flex; gap: 8px; }
+  .log .time { color: var(--muted); white-space: nowrap; }
+  .log .lvl-error { color: var(--red); font-weight: 700; }
+  .log .lvl-warn { color: var(--amber); font-weight: 700; }
+  .log .lvl-info { color: var(--accent); }
+  .empty { color: var(--muted); padding: 22px; text-align: center; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
+  code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>单节点 CNI 演练台</h1>
+  <span class="sub">IP 分配 · ADD 幂等重试 · DEL 保留语义（内存态，刷新不丢，重启复位）</span>
+</header>
+
+<main>
+  <!-- 地址池 + 故障注入 -->
+  <div class="grid2">
+    <section class="card">
+      <h2>① IPv4 地址池</h2>
+      <div class="row">
+        <input type="text" id="cidr" placeholder="例如 10.244.8.0/29" value="10.244.8.0/29">
+        <button onclick="setPool(false)">设置地址池</button>
+        <button class="secondary" onclick="setPool(true)">强制重置</button>
+        <button class="ghost" onclick="resetAll()">清空全部状态</button>
+      </div>
+      <div class="stats" id="poolStats"><span class="muted">尚未设置地址池</span></div>
+      <div class="hint">建议使用 /29、/30 这类小段，便于观察地址耗尽与保留效果。</div>
+    </section>
+
+    <section class="card">
+      <h2>② 故障注入开关</h2>
+      <div class="row">
+        <label class="switch" id="sw-drop">
+          <input type="checkbox" onchange="toggleFault('drop_add_receipt', this.checked, 'sw-drop')">
+          <span>
+            <span class="t">网卡配好后丢失 ADD 回执</span>
+            <div class="d">节点侧网卡与地址已生效，但调用方收不到成功回执；租约停留 reserved，重试须沿用原地址。</div>
+          </span>
+        </label>
+        <label class="switch" id="sw-remove">
+          <input type="checkbox" onchange="toggleFault('remove_status_unknown', this.checked, 'sw-remove')">
+          <span>
+            <span class="t">撤除网卡时查不到状态</span>
+            <div class="d">DEL 无法确认网卡是否撤除，地址继续保留给原沙箱（removing），直到重试确认。</div>
+          </span>
+        </label>
+      </div>
+    </section>
+  </div>
+
+  <!-- 创建沙箱 -->
+  <section class="card">
+    <h2>③ 创建沙箱（CNI ADD）</h2>
+    <div class="row">
+      <input type="text" id="sbxId" placeholder="沙箱 ID（留空自动生成）">
+      <input type="text" id="ifname" placeholder="网卡名" value="eth0">
+      <button onclick="createSbx(false)">创建 / ADD</button>
+      <button class="secondary" onclick="createSbx(true)">单次关闭丢回执后 ADD</button>
+    </div>
+    <div class="hint">“单次关闭”只对这一次请求关闭丢回执故障，用于演练故障消除后的首次重试，不改动全局开关。</div>
+  </section>
+
+  <!-- 租约 / 网卡 并排 -->
+  <div class="side-by-side">
+    <section class="card">
+      <h2>④ 租约视图（CNI 分配记录 · 地址归属以此为准）</h2>
+      <table>
+        <thead><tr><th>沙箱 ID</th><th>租约地址</th><th>状态</th><th>ADD 次数</th><th>操作</th></tr></thead>
+        <tbody id="leaseRows"></tbody>
+      </table>
+    </section>
+    <section class="card">
+      <h2>⑤ 模拟网卡实际地址（节点真实状态）</h2>
+      <table>
+        <thead><tr><th>沙箱 ID</th><th>网卡</th><th>实际地址</th><th>网卡状态</th></tr></thead>
+        <tbody id="nicRows"></tbody>
+      </table>
+    </section>
+  </div>
+
+  <!-- 事件日志 -->
+  <section class="card">
+    <h2>⑥ 事件日志</h2>
+    <div class="log" id="log"></div>
+  </section>
+</main>
+
+<div id="toast"></div>
+
+<script>
+let STATE = { leases: [], nics: [], faults: {}, events: [], pool: null, pool_stats: null };
+
+async function api(method, url, body) {
+  const opt = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== undefined) opt.body = JSON.stringify(body);
+  const res = await fetch(url, opt);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.message || ('HTTP ' + res.status)), { code: data.error });
+  return data;
+}
+
+function toast(msg, ok) {
+  const el = document.createElement('div');
+  el.className = 'toast ' + (ok ? 'ok' : 'err');
+  el.textContent = msg;
+  document.getElementById('toast').appendChild(el);
+  setTimeout(() => el.remove(), 6000);
+}
+
+async function call(fn, okMsg) {
+  try { const r = await fn(); if (okMsg) toast(okMsg, true); return r; }
+  catch (e) { toast(e.message, false); return null; }
+  finally { await refresh(); }
+}
+
+const LEASE_LABEL = {
+  reserved: ['reserved · 待确认', 'b-reserved'],
+  configured: ['configured · 已接入', 'b-configured'],
+  removing: ['removing · 撤除受阻', 'b-removing'],
+  released: ['released · 已释放', 'b-released'],
+};
+const NIC_LABEL = {
+  configured: ['configured', 'b-nic-configured'],
+  removing: ['removing · 状态未知', 'b-nic-removing'],
+};
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const badge = (map, key) => { const [t, c] = map[key] || [key, '']; return `<span class="badge ${c}">${esc(t)}</span>`; };
+
+function render() {
+  // 地址池统计
+  const ps = STATE.pool_stats;
+  document.getElementById('poolStats').innerHTML = STATE.pool
+    ? `<span>网段 <b class="mono">${esc(STATE.pool.cidr)}</b></span>
+       <span>已占用 <b>${ps.used}</b> / ${ps.total}</span>
+       <span class="mono">可用：${ps.available_addresses.map(a => `<span class="muted">${esc(a)}</span>`).join(' ') || '无'}</span>`
+    : '<span class="muted">尚未设置地址池</span>';
+
+  // 故障开关
+  document.getElementById('sw-drop').classList.toggle('on', !!STATE.faults.drop_add_receipt);
+  document.getElementById('sw-remove').classList.toggle('on', !!STATE.faults.remove_status_unknown);
+  document.querySelector('#sw-drop input').checked = !!STATE.faults.drop_add_receipt;
+  document.querySelector('#sw-remove input').checked = !!STATE.faults.remove_status_unknown;
+
+  // 两张表用同一组沙箱 ID 对齐行，方便左右对照
+  const ids = [...new Set([
+    ...STATE.leases.map(l => l.sandbox_id),
+    ...STATE.nics.map(n => n.sandbox_id),
+  ])].sort();
+  const leaseById = Object.fromEntries(STATE.leases.map(l => [l.sandbox_id, l]));
+  const nicById = Object.fromEntries(STATE.nics.map(n => [n.sandbox_id, n]));
+
+  const lb = document.getElementById('leaseRows');
+  const nb = document.getElementById('nicRows');
+  if (!ids.length) {
+    lb.innerHTML = '<tr><td colspan="5" class="empty">暂无租约，先设置地址池再创建沙箱</td></tr>';
+    nb.innerHTML = '<tr><td colspan="4" class="empty">节点上还没有模拟网卡</td></tr>';
+  } else {
+    lb.innerHTML = ids.map(id => {
+      const l = leaseById[id];
+      if (!l) return `<tr><td class="mono">${esc(id)}</td><td colspan="4" class="muted">无租约</td></tr>`;
+      const held = l.state === 'reserved' || l.state === 'removing';
+      const actions = l.state === 'released' ? '<span class="muted">—</span>' : `
+        <div class="actions">
+          <button class="secondary" onclick="retryAdd('${esc(id)}', null)">重试 ADD</button>
+          <button class="secondary" onclick="retryAdd('${esc(id)}', false)">关故障重试</button>
+          <button class="danger" onclick="delSbx('${esc(id)}', null)">DEL</button>
+          <button class="ghost" onclick="delSbx('${esc(id)}', false)">关故障 DEL</button>
+        </div>`;
+      return `<tr>
+        <td class="mono">${esc(id)}</td>
+        <td class="mono ${held ? 'ip-held' : 'ip'}">${esc(l.ipv4)}</td>
+        <td>${badge(LEASE_LABEL, l.state)}</td>
+        <td>${l.add_attempts}</td>
+        <td>${actions}</td>
+      </tr>`;
+    }).join('');
+    nb.innerHTML = ids.map(id => {
+      const n = nicById[id];
+      if (!n) return `<tr><td class="mono">${esc(id)}</td><td colspan="3" class="muted">— 无网卡（已撤除或从未配置）</td></tr>`;
+      return `<tr>
+        <td class="mono">${esc(id)}</td>
+        <td class="mono">${esc(n.ifname)}</td>
+        <td class="mono ip">${esc(n.ipv4)}</td>
+        <td>${badge(NIC_LABEL, n.state)}</td>
+      </tr>`;
+    }).join('');
+  }
+
+  document.getElementById('log').innerHTML = STATE.events.map(e =>
+    `<div class="e"><span class="time">${esc(e.time)}</span><span class="lvl-${esc(e.level)}">${esc(e.level.toUpperCase())}</span><span>${esc(e.message)}</span></div>`
+  ).join('') || '<div class="empty">暂无事件</div>';
+}
+
+async function refresh() {
+  STATE = await api('GET', '/api/state');
+  render();
+}
+
+async function setPool(force) {
+  const cidr = document.getElementById('cidr').value.trim();
+  if (!cidr) return toast('请输入 CIDR，例如 10.244.8.0/29', false);
+  await call(() => api('POST', '/api/pool', { cidr, force }), force ? '地址池已强制重置' : '地址池已设置');
+}
+async function resetAll() {
+  if (!confirm('确认清空地址池、全部租约、网卡与故障开关？')) return;
+  await call(() => api('POST', '/api/reset'), '已清空全部状态');
+}
+async function toggleFault(name, value, boxId) {
+  await call(() => api('POST', '/api/faults', { [name]: value }));
+}
+async function createSbx(forceNoDrop) {
+  const sandbox_id = document.getElementById('sbxId').value.trim();
+  const ifname = document.getElementById('ifname').value.trim() || 'eth0';
+  const body = { ifname };
+  if (sandbox_id) body.sandbox_id = sandbox_id;
+  if (forceNoDrop) body.drop_add_receipt = false;
+  const r = await call(() => api('POST', '/api/sandboxes', body));
+  if (r) { document.getElementById('sbxId').value = ''; toast(`沙箱 ${r.sandbox_id} 已接入 ${r.lease.ipv4}`, true); }
+}
+async function retryAdd(id, forceNoDrop) {
+  const body = forceNoDrop === null ? {} : { drop_add_receipt: forceNoDrop };
+  const r = await call(() => api('POST', `/api/sandboxes/${encodeURIComponent(id)}/retry`, body));
+  if (r) toast(`重试成功：${id} 沿用 ${r.lease.ipv4}，已确认接入`, true);
+}
+async function delSbx(id, forceHealthy) {
+  const body = forceHealthy === null ? {} : { remove_status_unknown: forceHealthy };
+  const r = await call(() => api('DELETE', `/api/sandboxes/${encodeURIComponent(id)}`, body));
+  if (r) toast(r.idempotent ? `${id} 已不存在，DEL 幂等成功` : `${id} 网卡已撤除，地址 ${r.released_ipv4 || ''} 已回收`, true);
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
